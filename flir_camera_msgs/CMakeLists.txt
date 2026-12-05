@@ -26,6 +26,8 @@ find_package(std_msgs REQUIRED)
 rosidl_generate_interfaces(
   ${PROJECT_NAME}
   msg/ImageMetaData.msg
+  msg/ArchiveFrame.msg
+  msg/ArchiveDrop.msg
   msg/CameraControl.msg
   DEPENDENCIES builtin_interfaces std_msgs
   ADD_LINTER_TESTS)

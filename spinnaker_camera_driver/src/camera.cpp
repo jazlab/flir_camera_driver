@@ -25,6 +25,7 @@
 #include <iostream>
 #include <sensor_msgs/fill_image.hpp>
 #include <sensor_msgs/image_encodings.hpp>
+#include <spinnaker_camera_driver/archive_frame.hpp>
 #include <spinnaker_camera_driver/camera_driver.hpp>
 #include <spinnaker_camera_driver/exposure_controller.hpp>
 #include <spinnaker_camera_driver/logging.hpp>
@@ -246,9 +247,24 @@ void Camera::makePublishers()
   unmatchedMetaPub_ = rclcpp::create_publisher<flir_camera_msgs::msg::ImageMetaData>(
     node_parameters_interface_, node_topics_interface_, "~/" + topicPrefix_ + "meta_unmatched",
     rclcpp::QoS(metaQosDepth_));
-  pub_ = imageTransport_->advertiseCamera("~/" + topicPrefix_ + "image_raw", qosDepth_);
-  unmatchedPub_ =
-    imageTransport_->advertiseCamera("~/" + topicPrefix_ + "image_raw_unmatched", qosDepth_);
+  if (!archiveFrames_) {
+    pub_ = imageTransport_->advertiseCamera("~/" + topicPrefix_ + "image_raw", qosDepth_);
+    unmatchedPub_ =
+      imageTransport_->advertiseCamera("~/" + topicPrefix_ + "image_raw_unmatched", qosDepth_);
+    return;
+  }
+  archivePub_ = publisher<flir_camera_msgs::msg::ArchiveFrame>(
+    "archive_frame", rclcpp::QoS(qosDepth_).best_effort());
+  dropPub_ = publisher<flir_camera_msgs::msg::ArchiveDrop>("archive_drop", metaQosDepth_);
+  samplePub_ = publisher<std_msgs::msg::UInt32>("archive_sample", 1);
+  infoPub_ = publisher<sensor_msgs::msg::CameraInfo>("camera_info", qosDepth_);
+  previewPub_ = publisher<sensor_msgs::msg::CompressedImage>(
+    "archive_preview", rclcpp::QoS(1).best_effort());
+  // Optional legacy clients use the same bytes. Never encode a second JPEG.
+  jpegPub_ = publisher<sensor_msgs::msg::CompressedImage>("image_raw/compressed", qosDepth_);
+  unmatchedJpegPub_ = publisher<sensor_msgs::msg::CompressedImage>("image_raw_unmatched/compressed", qosDepth_);
+  rawPub_ = publisher<sensor_msgs::msg::Image>("image_raw", qosDepth_);
+  unmatchedRawPub_ = publisher<sensor_msgs::msg::Image>("image_raw_unmatched", qosDepth_);
 }
 
 void Camera::makeSubscribers()
@@ -417,7 +433,11 @@ void Camera::checkSubscriptions()
 {
   if (streamOnlyWhileSubscribed_) {
     if (
-      pub_.getNumSubscribers() > 0 || unmatchedPub_.getNumSubscribers() > 0 ||
+      (archivePub_ ? (archivePub_->get_subscription_count() || rawPub_->get_subscription_count() ||
+                      unmatchedRawPub_->get_subscription_count() || jpegPub_->get_subscription_count() ||
+                      unmatchedJpegPub_->get_subscription_count() || infoPub_->get_subscription_count() ||
+                      samplePub_->get_subscription_count() || previewPub_->get_subscription_count()) :
+                     (pub_.getNumSubscribers() > 0 || unmatchedPub_.getNumSubscribers() > 0)) ||
       metaPub_->get_subscription_count() != 0 ||
       unmatchedMetaPub_->get_subscription_count() != 0) {
       if (!cameraStreaming_) {
@@ -460,6 +480,11 @@ void Camera::readParameters()
   frameId_ = safe_declare<std::string>(prefix_ + "frame_id", name());
   dumpNodeMap_ = safe_declare<bool>(prefix_ + "dump_node_map", false);
   qosDepth_ = safe_declare<int>(prefix_ + "image_queue_size", 4);
+  archiveFrames_ = safe_declare<bool>(prefix_ + "archive_frames", false);
+  archiveQuality_ = safe_declare<int>(prefix_ + "archive_jpeg_quality", 80);
+  if (archiveQuality_ < 1 || archiveQuality_ > 100) {
+    throw std::invalid_argument("archive_jpeg_quality must be in [1, 100]");
+  }
   maxBufferQueueSize_ = static_cast<size_t>(safe_declare<int>(prefix_ + "buffer_queue_size", 4));
   metaQosDepth_ = safe_declare<int>(prefix_ + "metadata_queue_size", 32);
   computeBrightness_ = safe_declare<bool>(prefix_ + "compute_brightness", false);
@@ -726,10 +751,15 @@ void Camera::controlCallback(const flir_camera_msgs::msg::CameraControl::UniqueP
 
 void Camera::processImage(const ImageConstPtr & im)
 {
+  if (im->dropReason_) {
+    recordDrop(*im, im->dropReason_);
+    return;
+  }
+  bool accepted;
   {
     std::unique_lock<std::mutex> lock(mutex_);
     queuedCount_++;
-    const bool accepted = bufferQueue_.size() < maxBufferQueueSize_;
+    accepted = bufferQueue_.size() < maxBufferQueueSize_;
     if (accepted) {
       bufferQueue_.push_back(im);
       cv_.notify_all();
@@ -741,11 +771,33 @@ void Camera::processImage(const ImageConstPtr & im)
       imageArrivalDiagnostic_->tick();
     }
   }
+  if (!accepted) {
+    recordDrop(*im, "publisher_queue_full");
+  }
+}
+
+void Camera::recordDrop(const Image & im, const char * reason)
+{
+  if (!dropPub_) { return; }
+  flir_camera_msgs::msg::ArchiveDrop event;
+  event.header.frame_id = frameId_;
+  event.header.stamp = rclcpp::Time(im.time_, RCL_SYSTEM_TIME);
+  event.camera_frame_id = im.frameId_;
+  event.camera_frame_id_valid = im.frameIdValid_;
+  event.reason = reason;
+  try {
+    dropPub_->publish(event);
+  } catch (const std::exception & e) {
+    // Do not let a DDS error escape the SDK callback. Retain the ID in the
+    // driver log if the small exception record could not be submitted.
+    LOG_ERROR("archive_drop publish failed: native ID " << im.frameId_
+              << " valid=" << im.frameIdValid_ << " reason=" << reason << ": " << e.what());
+  }
 }
 
 void Camera::run()
 {
-  while (keepRunning_ && rclcpp::ok()) {
+  while (rclcpp::ok()) {
     {
       ImageConstPtr img;
       {  // ------- locked section ---
@@ -755,6 +807,7 @@ void Camera::run()
         while (bufferQueue_.empty() && keepRunning_ && rclcpp::ok()) {
           cv_.wait_for(lock, timeout);
         }
+        if (bufferQueue_.empty() && !keepRunning_) { return; }
         if (!bufferQueue_.empty()) {
           // Preserve acquisition order. Processing the newest image first
           // turns a short publisher stall into a reversed FrameID sequence,
@@ -763,7 +816,9 @@ void Camera::run()
           bufferQueue_.pop_front();
         }
       }  // -------- end of locked section
-      if (img && keepRunning_ && rclcpp::ok()) {
+      // A normal lifecycle stop has stopped SDK ingress. Drain any already
+      // accepted exposures before destroying their publishers.
+      if (img && rclcpp::ok()) {
         const auto age_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::high_resolution_clock::now().time_since_epoch()).count() -
           static_cast<int64_t>(img->time_);
@@ -787,7 +842,7 @@ void Camera::run()
             cpu_clock_valid && cpu_end_valid ?
             static_cast<uint64_t>(std::max<int64_t>(0, cpu_ns) / 1000) : 0);
         }
-        if (exposureController_) {
+        if (exposureController_ && keepRunning_) {
           exposureController_->update(this, img);
         }
       }
@@ -857,13 +912,74 @@ rclcpp::Time Camera::getAdjustedTimeStamp(uint64_t t, int64_t sensorTime)
   return (adjustedTime);
 }
 
+bool Camera::publishArchive(const Image & im, bool matched, const std::string & encoding)
+{
+  std::unique_ptr<flir_camera_msgs::msg::ArchiveFrame> frame;
+  try {
+    frame = std::make_unique<flir_camera_msgs::msg::ArchiveFrame>(
+      encodeArchiveFrame(im, imageMsg_.header, synchronizer_ && matched, archiveQuality_));
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR_THROTTLE(get_logger(), *clock(), 5000, "archive JPEG: %s", e.what());
+    recordDrop(im, "archive_encode_failed");
+    return false;
+  }
+  // Never gate the recording publisher on graph discovery. One native frame,
+  // one archive publish, irrespective of the live timestamp estimator.
+  auto & jpeg = matched ? jpegPub_ : unmatchedJpegPub_;
+  const auto now = chrono::steady_clock::now();
+  const bool legacy = jpeg->get_subscription_count() || jpeg->get_intra_process_subscription_count();
+  const bool preview = now >= nextPreview_ &&
+    (previewPub_->get_subscription_count() || previewPub_->get_intra_process_subscription_count());
+  std::unique_ptr<sensor_msgs::msg::CompressedImage> view;
+  if (legacy || preview) {
+    // Never deserialize 120 Hz in Python just to display 10 Hz. Standard
+    // preview copies the existing JPEG only on demand at the bounded tap.
+    view = std::make_unique<sensor_msgs::msg::CompressedImage>();
+    view->header = frame->header;
+    view->format = frame->format;
+    view->data = frame->data;
+  }
+  const auto jpegBytes = frame->data.size();
+  try {
+    archivePub_->publish(std::move(frame));
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR_THROTTLE(get_logger(), *clock(), 5000, "archive publish: %s", e.what());
+    recordDrop(im, "archive_publish_failed");
+    return false;
+  }
+  if (now >= nextArchiveSample_) {
+    std_msgs::msg::UInt32 sample;
+    sample.data = static_cast<uint32_t>(jpegBytes);
+    samplePub_->publish(sample);
+    nextArchiveSample_ = now + chrono::seconds(1);
+  }
+  if (preview) {
+    if (legacy) { jpeg->publish(*view); }
+    previewPub_->publish(std::move(view));
+    nextPreview_ = now + chrono::milliseconds(100);
+  } else if (legacy) {
+    jpeg->publish(std::move(view));
+  }
+  auto & raw = matched ? rawPub_ : unmatchedRawPub_;
+  if (raw->get_subscription_count() || raw->get_intra_process_subscription_count()) {
+    auto msg = std::make_unique<sensor_msgs::msg::Image>(imageMsg_);
+    if (sensor_msgs::fillImage(*msg, encoding, im.height_, im.width_, im.stride_, im.pixels_.data())) {
+      raw->publish(std::move(msg));
+    }
+  }
+  if (infoPub_->get_subscription_count() || infoPub_->get_intra_process_subscription_count()) {
+    infoPub_->publish(cameraInfoMsg_);
+  }
+  return true;
+}
+
 PipelineCounters::Outcome Camera::doPublish(const ImageConstPtr & im)
 {
   rclcpp::Time t;
   bool synchronizedTimestampValid = true;
   if (synchronizer_) {
-    uint64_t t_64;
-    bool haveTime = synchronizer_->getTimeStamp(
+    uint64_t t_64 = im->time_;
+    bool haveTime = im->frameIdValid_ && synchronizer_->getTimeStamp(
       im->time_, im->imageTime_, im->frameId_, im->numIncomplete_, &t_64);
     t = rclcpp::Time(t_64, RCL_SYSTEM_TIME);
     if (!haveTime) {
@@ -902,27 +1018,28 @@ PipelineCounters::Outcome Camera::doPublish(const ImageConstPtr & im)
   bool canEncode{false};
   const std::string encoding = flir_to_ros_encoding(im->pixelFormat_, &canEncode);
   if (!canEncode) {
+    recordDrop(*im, "unsupported_ros_encoding");
     LOG_WARN(
       "no ROS encoding for pixel format "
       << spinnaker_camera_driver::pixel_format::to_string(im->pixelFormat_));
     return PipelineCounters::Outcome::FAILED;
   }
 
-  sensor_msgs::msg::CameraInfo::UniquePtr cinfo(new sensor_msgs::msg::CameraInfo(cameraInfoMsg_));
-  // will make deep copy. Do we need to? Probably...
-  sensor_msgs::msg::Image::UniquePtr img(new sensor_msgs::msg::Image(imageMsg_));
-  bool ret =
-    sensor_msgs::fillImage(*img, encoding, im->height_, im->width_, im->stride_, im->data_);
-  if (!ret) {
-    LOG_ERROR("fill image failed!");
+  bool ret;
+  if (archivePub_) {
+    ret = publishArchive(*im, synchronizedTimestampValid, encoding);
   } else {
-    if (synchronizedTimestampValid) {
-      pub_.publish(std::move(img), std::move(cinfo));
-      publishedCount_++;
+    auto cinfo = std::make_unique<sensor_msgs::msg::CameraInfo>(cameraInfoMsg_);
+    auto img = std::make_unique<sensor_msgs::msg::Image>(imageMsg_);
+    ret = sensor_msgs::fillImage(*img, encoding, im->height_, im->width_, im->stride_, im->pixels_.data());
+    if (ret) {
+      auto & pub = synchronizedTimestampValid ? pub_ : unmatchedPub_;
+      pub.publish(std::move(img), std::move(cinfo));
     } else {
-      unmatchedPub_.publish(std::move(img), std::move(cinfo));
+      LOG_ERROR("fill image failed!");
     }
   }
+  if (ret && synchronizedTimestampValid) { publishedCount_++; }
   metaMsg_.header.stamp = t;
   metaMsg_.brightness = im->brightness_;
   metaMsg_.exposure_time = im->exposureTime_;
@@ -1044,8 +1161,19 @@ void Camera::destroyPublishers()
 {
   metaPub_.reset();
   unmatchedMetaPub_.reset();
-  pub_.shutdown();
-  unmatchedPub_.shutdown();
+  archivePub_.reset();
+  dropPub_.reset();
+  samplePub_.reset();
+  infoPub_.reset();
+  previewPub_.reset();
+  jpegPub_.reset();
+  unmatchedJpegPub_.reset();
+  rawPub_.reset();
+  unmatchedRawPub_.reset();
+  if (!archiveFrames_) {
+    pub_.shutdown();
+    unmatchedPub_.shutdown();
+  }
 }
 
 void Camera::startDiagnostics()

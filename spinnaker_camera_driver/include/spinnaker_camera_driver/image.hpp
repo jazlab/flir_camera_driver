@@ -18,39 +18,32 @@
 
 #include <memory>
 #include <spinnaker_camera_driver/pixel_format.hpp>
+#include <vector>
 
 namespace spinnaker_camera_driver
 {
 class Image
 {
 public:
-  Image(
-    uint64_t t, int16_t brightness, uint32_t et, uint32_t maxEt, float gain, int64_t imgT,
-    int64_t lineStatus, size_t imageSize, int status, const void * data, size_t w, size_t h,
-    size_t stride, size_t bitsPerPixel, size_t numChan, uint64_t frameId,
-    pixel_format::PixelFormat pixFmt, size_t numIncomplete);
+  // Must be called before returning the SDK buffer. Only image rows (including
+  // row padding), never trailing chunk records, are copied into the queue.
+  bool ownPixels(const void * data, size_t bytes, size_t w, size_t h, size_t stride);
 
   // ----- variables --
-  uint64_t time_;
-  int16_t brightness_;
-  uint32_t exposureTime_;
-  uint32_t maxExposureTime_;
-  float gain_;
-  int64_t imageTime_;
-  int64_t exposureEndLineStatus;
-  size_t imageSize_;
-  int imageStatus_;
-  const void * data_;
-  size_t width_;
-  size_t height_;
-  size_t stride_;  // in bytes
-  size_t bitsPerPixel_;
-  size_t numChan_;
-  uint64_t frameId_;
-  pixel_format::PixelFormat pixelFormat_;
-  size_t numIncomplete_;
-
-private:
+  uint64_t time_{0};
+  int16_t brightness_{-1};
+  uint32_t exposureTime_{0};
+  uint32_t maxExposureTime_{0};
+  float gain_{0};
+  int64_t imageTime_{0};
+  int64_t exposureEndLineStatus{0};
+  std::vector<uint8_t> pixels_;
+  size_t width_{0}, height_{0}, stride_{0};
+  uint64_t frameId_{0};
+  bool frameIdValid_{false}, cameraTimeValid_{false}, lineStatusValid_{false};
+  pixel_format::PixelFormat pixelFormat_{pixel_format::INVALID};
+  size_t numIncomplete_{0};
+  const char * dropReason_{nullptr};
 };
 typedef std::shared_ptr<Image> ImagePtr;
 typedef std::shared_ptr<const Image> ImageConstPtr;
