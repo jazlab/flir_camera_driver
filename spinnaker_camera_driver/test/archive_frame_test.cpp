@@ -2,11 +2,64 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <opencv2/imgcodecs.hpp>
 #include <spinnaker_camera_driver/archive_frame.hpp>
 
 namespace scd = spinnaker_camera_driver;
+
+TEST(ArchiveFrame, reusableCodecMatchesOptionalSixCameraSamples)
+{
+  const auto * root = std::getenv("FLIR_REAL_RAW_SAMPLES");
+  if (!scd::reusableJpegAvailable() || !root || !*root) {
+    GTEST_SKIP() << "Requires libjpeg-turbo and FLIR_REAL_RAW_SAMPLES";
+  }
+  const std::string cameras[] = {"left_front_top", "left_back_top", "left_bottom",
+    "right_front_top", "right_back_top", "right_bottom"};
+  const std_msgs::msg::Header header;
+  for (const auto & camera : cameras) {
+    for (int i = 0; i < 24; ++i) {
+      SCOPED_TRACE(camera + ":" + std::to_string(i));
+      const auto name = std::string(root) + "/" + camera + "_cam." +
+        (i < 10 ? "0" : "") + std::to_string(i) + ".pgm";
+      const auto raw = cv::imread(name, cv::IMREAD_GRAYSCALE);
+      ASSERT_EQ(raw.cols, 1920);
+      ASSERT_EQ(raw.rows, 1200);
+      scd::Image im;
+      im.pixelFormat_ = scd::pixel_format::BayerRG8;
+      im.frameId_ = 30 + i;
+      im.imageTime_ = 90000 + i;
+      im.frameIdValid_ = im.cameraTimeValid_ = im.lineStatusValid_ = true;
+      im.exposureEndLineStatus = i % 2 == 0 ? 8 : 0;
+      ASSERT_TRUE(im.ownPixels(raw.data, raw.rows * raw.step, raw.cols, raw.rows, raw.step));
+      const auto original = scd::encodeArchiveFrame(im, header, true, 80);
+      EXPECT_EQ(original, scd::encodeArchiveFrame(im, header, true, 80, nullptr, true));
+    }
+  }
+}
+
+TEST(ArchiveFrame, reusableCodecPreservesOwnershipAndRecoversAfterFatalError)
+{
+  if (!scd::reusableJpegAvailable()) {GTEST_SKIP() << "Requires libjpeg-turbo";}
+  scd::Image good, bad;
+  good.pixelFormat_ = bad.pixelFormat_ = scd::pixel_format::BGR8;
+  const std::vector<uint8_t> red(90 * 50 * 3, 70);
+  const std::vector<uint8_t> too_wide(70000 * 3, 20);
+  ASSERT_TRUE(good.ownPixels(red.data(), red.size(), 90, 50, 90 * 3));
+  ASSERT_TRUE(bad.ownPixels(too_wide.data(), too_wide.size(), 70000, 1, 70000 * 3));
+  const std_msgs::msg::Header header;
+  const auto reference = scd::encodeArchiveFrame(good, header, true, 80);
+  const auto retained = scd::encodeArchiveFrame(good, header, true, 80, nullptr, true);
+  EXPECT_EQ(retained, reference);
+  EXPECT_THROW(scd::encodeArchiveFrame(bad, header, true, 80, nullptr, true), std::runtime_error);
+  const std::vector<uint8_t> different(48 * 30 * 3, 210);
+  ASSERT_TRUE(good.ownPixels(different.data(), different.size(), 48, 30, 48 * 3));
+  const auto next = scd::encodeArchiveFrame(good, header, false, 73, nullptr, true);
+  EXPECT_EQ(next, scd::encodeArchiveFrame(good, header, false, 73));
+  EXPECT_NE(next.data, retained.data);
+  EXPECT_EQ(retained, reference);
+}
 
 TEST(ArchiveFrame, reusedSdkBufferKeepsFirstExposureAndBothPathsHaveIdenticalColor)
 {
@@ -81,4 +134,20 @@ TEST(ArchiveFrame, refusesTruncatedOrUnrepresentablePayload)
   EXPECT_THROW(scd::encodeArchiveFrame(im, header, false, 80), std::invalid_argument);
   im.pixelFormat_ = scd::pixel_format::Mono8;
   EXPECT_THROW(scd::encodeArchiveFrame(im, header, false, 80), std::invalid_argument);
+}
+TEST(ArchiveStageTiming, AggregatesOnlyMeasuredStages)
+{
+  spinnaker_camera_driver::StageTotals totals;
+  totals.add({12000, 12000, false});
+  for (int i = 0; i < 95; ++i) {
+    totals.add({2111, 1900, true});
+  }
+  for (int i = 0; i < 5; ++i) {
+    totals.add({13000, 6500, true});
+  }
+  EXPECT_EQ(totals.frames, 100u);
+  EXPECT_EQ(totals.wall_us, 95u * 2111u + 65000u);
+  EXPECT_EQ(totals.cpu_us, 95u * 1900u + 32500u);
+  EXPECT_EQ(totals.p95_us(), 2250u);
+  EXPECT_EQ(totals.max_us, 13000u);
 }

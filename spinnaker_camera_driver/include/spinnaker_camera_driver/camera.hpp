@@ -33,6 +33,7 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <spinnaker_camera_driver/archive_worker_pool.hpp>
 #include <spinnaker_camera_driver/diagnostic_levels.hpp>
 #include <spinnaker_camera_driver/image.hpp>
 #include <spinnaker_camera_driver/lifecycle_types.hpp>
@@ -69,6 +70,13 @@ public:
   ~Camera();
 
   void setSynchronizer(const std::shared_ptr<Synchronizer> & s) { synchronizer_ = s; }
+  // Set before configure/activate; only the camera's publisher thread encodes.
+  void setArchiveReuse(bool enabled) { archiveReuse_ = enabled; }
+  // Install before configure/activate; callbacks only read this pointer.
+  void setArchiveWorkerPool(const std::shared_ptr<ArchiveWorkerPool> & pool)
+  {
+    archiveWorkerPool_ = pool;
+  }
   void setExposureController(const std::shared_ptr<ExposureController> & e)
   {
     exposureController_ = e;
@@ -129,9 +137,11 @@ private:
   void controlCallback(const flir_camera_msgs::msg::CameraControl::UniquePtr msg);
   void updateStatus();
   void checkSubscriptions();
-  PipelineCounters::Outcome doPublish(const ImageConstPtr & im);
+  PipelineCounters::Outcome doPublish(const ImageConstPtr & im, ArchiveTimings * timings = nullptr,
+    std::future<EncodedArchiveFrame> * encoded = nullptr);
   void recordDrop(const Image & im, const char * reason);
-  bool publishArchive(const Image & im, bool matched, const std::string & encoding);
+  bool publishArchive(const Image & im, bool matched, const std::string & encoding,
+    ArchiveTimings * timings, std::future<EncodedArchiveFrame> * encoded);
   template <typename Msg>
   typename rclcpp::Publisher<Msg>::SharedPtr publisher(const std::string & topic, rclcpp::QoS qos)
   {
@@ -246,7 +256,14 @@ private:
   bool cameraStreaming_{false};
   std::mutex mutex_;
   std::condition_variable cv_;
-  std::deque<ImageConstPtr> bufferQueue_;
+  struct PendingFrame
+  {
+    ImageConstPtr image;
+    std::future<EncodedArchiveFrame> encoded;
+  };
+  std::deque<PendingFrame> bufferQueue_;
+  std::shared_ptr<ArchiveWorkerPool> archiveWorkerPool_;
+  bool archiveReuse_{false};
   size_t maxBufferQueueSize_{4};
   PipelineCounters pipelineCounters_;  // protected by mutex_
   std::shared_ptr<std::thread> thread_;

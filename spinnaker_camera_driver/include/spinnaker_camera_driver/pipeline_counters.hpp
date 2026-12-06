@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <spinnaker_camera_driver/archive_timing.hpp>
 
 namespace spinnaker_camera_driver
 {
@@ -22,6 +23,14 @@ struct PipelineCounters
   size_t queue_peak{0};
   uint64_t interval_wall_us_max{0}, interval_cpu_us_max{0}, interval_age_us_max{0};
   size_t interval_queue_peak{0};
+  StageTotals color, jpeg, archive_ros;
+
+  void archive_timing(const ArchiveTimings & stages)
+  {
+    color.add(stages.color);
+    jpeg.add(stages.jpeg);
+    archive_ros.add(stages.ros);
+  }
 
   void ingress(bool accepted, size_t depth)
   {
@@ -54,6 +63,9 @@ struct PipelineCounters
     const auto result = *this;
     interval_wall_us_max = interval_cpu_us_max = interval_age_us_max = 0;
     interval_queue_peak = current_depth;
+    color = {};
+    jpeg = {};
+    archive_ros = {};
     return result;
   }
 };

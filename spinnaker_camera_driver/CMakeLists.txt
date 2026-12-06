@@ -70,6 +70,7 @@ find_package(camera_info_manager REQUIRED)
 find_package(diagnostic_updater REQUIRED)
 find_package(flir_camera_msgs REQUIRED)
 find_package(image_transport REQUIRED)
+find_package(JPEG REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
@@ -105,6 +106,7 @@ add_library(camera_driver SHARED
   src/camera_driver.cpp
   src/camera.cpp
   src/archive_frame.cpp
+  src/archive_worker_pool.cpp
   src/spinnaker_wrapper.cpp
   src/spinnaker_wrapper_impl.cpp
   src/image.cpp
@@ -119,6 +121,7 @@ target_link_libraries(camera_driver
   yaml-cpp
   PRIVATE
   ${OpenCV_LIBS}
+  JPEG::JPEG
   Spinnaker::Spinnaker)
 
 

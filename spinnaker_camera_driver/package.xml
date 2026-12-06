@@ -32,6 +32,7 @@
   <depend>diagnostic_updater</depend>
   <depend>flir_camera_msgs</depend>
   <depend>image_transport</depend>
+  <depend>libjpeg</depend>
   <depend>libopencv-dev</depend>
   <depend>rclcpp</depend>
   <depend>rclcpp_components</depend>

@@ -16,6 +16,8 @@
 #include <image_transport/image_transport.hpp>
 #include <rclcpp/node_options.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
+#include <spinnaker_camera_driver/archive_frame.hpp>
+#include <spinnaker_camera_driver/archive_worker_pool.hpp>
 #include <spinnaker_camera_driver/exposure_controller.hpp>
 #include <spinnaker_camera_driver/lifecycle_types.hpp>
 #include <spinnaker_camera_driver/utils.hpp>
@@ -29,6 +31,22 @@ namespace spinnaker_synchronized_camera_driver
 SynchronizedCameraDriver::SynchronizedCameraDriver(const rclcpp::NodeOptions & options)
 : NodeType("sync_cam_driver", options), timeEstimator_(new TimeEstimator())
 {
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.read_only = true;
+  descriptor.description = "Shared JPEG workers; 0 preserves per-camera encoding";
+  const auto workers = declare_parameter<int64_t>("archive_workers", 0, descriptor);
+  if (workers < 0 || workers > 8) {
+    throw std::invalid_argument("archive_workers must be in [0, 8]");
+  }
+  archiveWorkers_ = static_cast<size_t>(workers);
+  descriptor.description = "Reuse libjpeg-turbo and scratch buffers on each camera publisher";
+  archiveReuse_ = declare_parameter<bool>("archive_reuse_jpeg", false, descriptor);
+  if (archiveReuse_ && archiveWorkers_ > 0) {
+    throw std::invalid_argument("archive_reuse_jpeg requires archive_workers=0");
+  }
+  if (archiveReuse_ && !spinnaker_camera_driver::reusableJpegAvailable()) {
+    throw std::invalid_argument("archive_reuse_jpeg requires libjpeg-turbo BGR support");
+  }
 #ifdef IMAGE_TRANSPORT_SUPPORTS_LIFECYCLE_NODE
   imageTransport_ = std::make_shared<ImageTransport>(image_transport::RequiredInterfaces(*this));
   get_node_base_interface()->get_context()->add_pre_shutdown_callback(
@@ -189,6 +207,14 @@ bool SynchronizedCameraDriver::createCameras()
   if (cameras.empty()) {
     BOMB_OUT("no cameras configured for synchronized driver!");
   }
+  std::shared_ptr<spinnaker_camera_driver::ArchiveWorkerPool> archivePool;
+  if (archiveWorkers_ > 0) {
+    archivePool = std::make_shared<spinnaker_camera_driver::ArchiveWorkerPool>(archiveWorkers_);
+    LOG_INFO("Shared FLIR JPEG worker pool: " << archiveWorkers_ << " workers");
+  } else {
+    LOG_INFO("FLIR JPEG encoding: one worker per camera ("
+      << (archiveReuse_ ? "reusable libjpeg-turbo" : "OpenCV") << ")");
+  }
   for (size_t i = 0; i < cameras.size(); i++) {
     const auto & c = cameras[i];
 #ifdef IMAGE_TRANSPORT_SUPPORTS_NODE_INTERFACES
@@ -204,6 +230,8 @@ bool SynchronizedCameraDriver::createCameras()
       get_node_base_interface(), get_node_parameters_interface(), get_node_logging_interface(),
       get_node_timers_interface(), get_node_clock_interface(), get_node_topics_interface(),
       get_node_services_interface(), imageTransport_.get(), mgr.get(), c, c, false);
+    cam->setArchiveWorkerPool(archivePool);
+    cam->setArchiveReuse(archiveReuse_);
     cameras_.insert({c, cam});
     timeKeepers_.push_back(std::make_shared<TimeKeeper>(i, c, this));
     cam->setSynchronizer(timeKeepers_.back());

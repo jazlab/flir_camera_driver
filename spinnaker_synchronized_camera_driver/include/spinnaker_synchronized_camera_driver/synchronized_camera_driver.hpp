@@ -74,6 +74,8 @@ private:
   rclcpp::TimerBase::SharedPtr statusTimer_;
   double avgFrameInterval_{-1};
   std::mutex mutex_;
+  size_t archiveWorkers_{0};
+  bool archiveReuse_{false};
   size_t numUpdatesRequired_{0};
   size_t numUpdatesReceived_{0};
   std::shared_ptr<TimeEstimator> timeEstimator_;
