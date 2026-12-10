@@ -282,12 +282,11 @@ static int16_t compute_brightness(
   }
   const uint64_t cnt = int_ceil(w, skip) * int_ceil(h, skip);
   uint64_t tot = 0;
-  const uint8_t * p = data;
   for (size_t row = 0; row < h; row += skip) {
+    const uint8_t * p = data + row * stride;
     for (size_t col = 0; col < w; col += skip) {
       tot += p[col];
     }
-    p += stride * skip;
   }
   return (tot / cnt);
 }
@@ -318,75 +317,75 @@ void SpinnakerWrapperImpl::getAndClearStatistics(SpinnakerWrapper::Stats * stats
   stats_.clear();
 }
 
+// A missing chunk must not mask a later, independently available field.
+template <typename Read>
+static bool read_native(Read read)
+{
+  try {
+    read();
+    return true;
+  } catch (const Spinnaker::Exception &) {
+    return false;
+  }
+}
+
 void SpinnakerWrapperImpl::OnImageEvent(Spinnaker::ImagePtr imgPtr)
 {
-  // make sure the status monitor is not modifying the camera
-  // or other shared state like lastTime_
+  const auto now = chrono::system_clock::now();
   Lock lock(statusMonitorMutex_);
-  // update frame rate
-  auto now = chrono::high_resolution_clock::now();
-  const uint64_t t = chrono::duration_cast<chrono::nanoseconds>(now.time_since_epoch()).count();
-  lastTime_ = t;
+  auto img = std::make_shared<Image>();
+  img->time_ = chrono::duration_cast<chrono::nanoseconds>(now.time_since_epoch()).count();
+  lastTime_ = img->time_;
   stats_.numberReceived++;
+  img->frameIdValid_ = read_native([&] { img->frameId_ = imgPtr->GetFrameID(); });
   if (imgPtr->IsIncomplete()) {
     stats_.numberIncomplete++;
     numIncompleteImages_++;
-  } else {
-    float expTime = 0;
-    float gain = 0;
-    int64_t stamp = 0;
-    int64_t lineStatus = 0;
-
-    try {
-      const Spinnaker::ChunkData & chunk = imgPtr->GetChunkData();
-      expTime = chunk.GetExposureTime();
-      gain = chunk.GetGain();
-      stamp = chunk.GetTimestamp();
-      lineStatus = chunk.GetExposureEndLineStatusAll();
-    } catch (const Spinnaker::Exception & e) {
-      // Without chunk data enabled there is no way to get e.g. the time stamps. Bad!
-      // Spinnaker: Image does not contain chunk data. [-1001]
-    }
-    const uint32_t maxExpTime =
-      static_cast<uint32_t>(is_readable(exposureTimeNode_) ? exposureTimeNode_->GetMax() : 0);
-    if (useIEEE1588_) {
-      Lock lock(cameraMutex_);
-      ptpStatus_ = camera_->GevIEEE1588Status();
-    }
-#if 0
-    std::cout << "got image: " << imgPtr->GetWidth() << "x" << imgPtr->GetHeight()
-              << " stride: " << imgPtr->GetStride() << " ts: " << stamp << " exp time: " << expTime
-              << " gain: " << gain << " bpp: " << imgPtr->GetBitsPerPixel()
-              << " chan: " << imgPtr->GetNumChannels()
-              << " tl payload type: " << imgPtr->GetTLPayloadType()
-              << " tl pix fmt: " << imgPtr->GetTLPixelFormat()
-              << " payload type: " << imgPtr->GetPayloadType()
-              << " pixfmt: " << imgPtr->GetPixelFormat() << "(" << imgPtr->GetPixelFormatName()
-              << ") int type: " << imgPtr->GetPixelFormatIntType()
-              << " frame id: " << imgPtr->GetFrameID() << " img id: " << imgPtr->GetID()
-              << " clock: " << getIEEE1588Status() << std::endl;
-#endif
-    // Note: GetPixelFormat() did not work for the grasshopper, so ignoring
-    // pixel format in image, using the one from the configuration
-    const int16_t brightness =
-      computeBrightness_
-        ? compute_brightness(
-            pixelFormat_, static_cast<const uint8_t *>(imgPtr->GetData()), imgPtr->GetWidth(),
-            imgPtr->GetHeight(), imgPtr->GetStride(), brightnessSkipPixels_)
-        : -1;
-    ImagePtr img(new Image(
-      t, brightness, expTime, maxExpTime, gain, stamp, lineStatus, imgPtr->GetImageSize(),
-      imgPtr->GetImageStatus(), imgPtr->GetData(), imgPtr->GetWidth(), imgPtr->GetHeight(),
-      imgPtr->GetStride(), imgPtr->GetBitsPerPixel(), imgPtr->GetNumChannels(),
-      imgPtr->GetFrameID(), pixelFormat_, numIncompleteImages_));
-    const size_t fid = imgPtr->GetFrameID();
-    if (lastFrameId_ != 0 && fid > lastFrameId_) {
-      stats_.numberSkipped += fid - lastFrameId_ - 1;
-    }
-    lastFrameId_ = fid;
-    numIncompleteImages_ = 0;
+    img->dropReason_ = "sdk_incomplete";
     callback_(img);
+    return;
   }
+  // The SDK owns GetData() only until this callback returns. Never place its
+  // pointer on the asynchronous publish queue, even on the unmatched path.
+  try {
+    if (!img->ownPixels(imgPtr->GetData(), imgPtr->GetImageSize(), imgPtr->GetWidth(),
+                        imgPtr->GetHeight(), imgPtr->GetStride())) {
+      img->dropReason_ = "invalid_image_extent";
+    }
+  } catch (const std::exception &) {
+    img->dropReason_ = "pixel_copy_failed";
+  }
+  if (img->dropReason_) {
+    callback_(img);
+    return;
+  }
+  img->pixelFormat_ = pixelFormat_;
+  read_native([&] { img->exposureTime_ = imgPtr->GetChunkData().GetExposureTime(); });
+  read_native([&] { img->gain_ = imgPtr->GetChunkData().GetGain(); });
+  img->cameraTimeValid_ = read_native([&] { img->imageTime_ = imgPtr->GetChunkData().GetTimestamp(); })
+                          && img->imageTime_ >= 0;
+  img->lineStatusValid_ = read_native([&] {
+    img->exposureEndLineStatus = imgPtr->GetChunkData().GetExposureEndLineStatusAll();
+  }) && img->exposureEndLineStatus >= 0;
+  img->maxExposureTime_ =
+    static_cast<uint32_t>(is_readable(exposureTimeNode_) ? exposureTimeNode_->GetMax() : 0);
+  if (useIEEE1588_) {
+    Lock cameraLock(cameraMutex_);
+    ptpStatus_ = camera_->GevIEEE1588Status();
+  }
+  if (computeBrightness_) {
+    img->brightness_ = compute_brightness(
+      pixelFormat_, img->pixels_.data(), img->width_, img->height_, img->stride_, brightnessSkipPixels_);
+  }
+  if (img->frameIdValid_) {
+    if (lastFrameId_ != 0 && img->frameId_ > lastFrameId_) {
+      stats_.numberSkipped += img->frameId_ - lastFrameId_ - 1;
+    }
+    lastFrameId_ = img->frameId_;
+  }
+  img->numIncomplete_ = numIncompleteImages_;
+  numIncompleteImages_ = 0;
+  callback_(img);
 }
 
 bool SpinnakerWrapperImpl::initCamera(const std::string & serialNumber)

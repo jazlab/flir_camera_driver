@@ -70,6 +70,8 @@ find_package(camera_info_manager REQUIRED)
 find_package(diagnostic_updater REQUIRED)
 find_package(flir_camera_msgs REQUIRED)
 find_package(image_transport REQUIRED)
+find_package(JPEG REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
@@ -103,6 +105,8 @@ set(ROS_DEPENDENCIES
 add_library(camera_driver SHARED
   src/camera_driver.cpp
   src/camera.cpp
+  src/archive_frame.cpp
+  src/archive_worker_pool.cpp
   src/spinnaker_wrapper.cpp
   src/spinnaker_wrapper_impl.cpp
   src/image.cpp
@@ -116,6 +120,8 @@ target_link_libraries(camera_driver
   ${ROS_DEPENDENCIES}
   yaml-cpp
   PRIVATE
+  ${OpenCV_LIBS}
+  JPEG::JPEG
   Spinnaker::Spinnaker)
 
 
@@ -139,6 +145,12 @@ target_include_directories(camera_driver_node
 )
 
 target_include_directories(camera_driver PRIVATE include)
+
+option(BUILD_ARCHIVE_BENCHMARK "Build offline six-camera Bayer/JPEG throughput probe" OFF)
+if(BUILD_ARCHIVE_BENCHMARK)
+  add_executable(benchmark_archive test/benchmark_archive.cpp)
+  target_link_libraries(benchmark_archive PRIVATE camera_driver ${OpenCV_LIBS})
+endif()
 
 if(SPINNAKER_WAS_DOWNLOADED)
   set(SPINNAKER_BUILD_SUBDIR "opt/spinnaker/lib")
@@ -205,6 +217,19 @@ install(PROGRAMS
 
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(pipeline_counters_test test/pipeline_counters_test.cpp)
+  target_include_directories(pipeline_counters_test PRIVATE include)
+  ament_add_gtest(archive_frame_test test/archive_frame_test.cpp)
+  target_link_libraries(archive_frame_test camera_driver ${OpenCV_LIBS})
+  ament_add_gtest(archive_graph_test test/archive_graph_test.cpp)
+  target_link_libraries(archive_graph_test camera_driver)
+  set_tests_properties(archive_graph_test PROPERTIES ENVIRONMENT
+    "ROS_DOMAIN_ID=177;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST")
+endif()
+
+option(ENABLE_LINT_TESTS "Run the optional ament source linters" ON)
+if(BUILD_TESTING AND ENABLE_LINT_TESTS)
   find_package(ament_cmake REQUIRED)
   find_package(ament_cmake_copyright REQUIRED)
   find_package(ament_cmake_cppcheck REQUIRED)

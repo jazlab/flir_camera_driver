@@ -21,6 +21,8 @@
 #include <deque>
 #include <diagnostic_updater/diagnostic_updater.hpp>
 #include <diagnostic_updater/publisher.hpp>
+#include <flir_camera_msgs/msg/archive_drop.hpp>
+#include <flir_camera_msgs/msg/archive_frame.hpp>
 #include <flir_camera_msgs/msg/camera_control.hpp>
 #include <flir_camera_msgs/msg/image_meta_data.hpp>
 #include <image_transport/image_transport.hpp>
@@ -29,13 +31,17 @@
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <spinnaker_camera_driver/archive_worker_pool.hpp>
 #include <spinnaker_camera_driver/diagnostic_levels.hpp>
 #include <spinnaker_camera_driver/image.hpp>
 #include <spinnaker_camera_driver/lifecycle_types.hpp>
+#include <spinnaker_camera_driver/pipeline_counters.hpp>
 #include <spinnaker_camera_driver/spinnaker_wrapper.hpp>
 #include <spinnaker_camera_driver/synchronizer.hpp>
 #include <std_msgs/msg/float64.hpp>
+#include <std_msgs/msg/u_int32.hpp>
 #include <thread>
 
 namespace spinnaker_camera_driver
@@ -64,12 +70,21 @@ public:
   ~Camera();
 
   void setSynchronizer(const std::shared_ptr<Synchronizer> & s) { synchronizer_ = s; }
+  // Set before configure/activate; only the camera's publisher thread encodes.
+  void setArchiveReuse(bool enabled) { archiveReuse_ = enabled; }
+  // Install before configure/activate; callbacks only read this pointer.
+  void setArchiveWorkerPool(const std::shared_ptr<ArchiveWorkerPool> & pool)
+  {
+    archiveWorkerPool_ = pool;
+  }
   void setExposureController(const std::shared_ptr<ExposureController> & e)
   {
     exposureController_ = e;
   }
   const std::string & getName() const { return (name_); }
   const std::string & getPrefix() const { return (prefix_); }
+  // Called by the existing low-rate synchronized-driver status timer.
+  void logPipelineStatistics();
 
   bool configure();    // corresponds to lifecycle configure
   bool activate();     // corresponds to lifecycle activate
@@ -77,6 +92,8 @@ public:
   bool deconfigure();  // corresponds to lifecycle cleanup
 
 private:
+  // Tests inject owned images directly without opening any SDK device.
+  friend class ArchiveGraphHarness;
   struct NodeInfo
   {
     enum NodeType { INVALID, ENUM, FLOAT, INT, BOOL, COMMAND };
@@ -120,7 +137,17 @@ private:
   void controlCallback(const flir_camera_msgs::msg::CameraControl::UniquePtr msg);
   void updateStatus();
   void checkSubscriptions();
-  void doPublish(const ImageConstPtr & im);
+  PipelineCounters::Outcome doPublish(const ImageConstPtr & im, ArchiveTimings * timings = nullptr,
+    std::future<EncodedArchiveFrame> * encoded = nullptr);
+  void recordDrop(const Image & im, const char * reason);
+  bool publishArchive(const Image & im, bool matched, const std::string & encoding,
+    ArchiveTimings * timings, std::future<EncodedArchiveFrame> * encoded);
+  template <typename Msg>
+  typename rclcpp::Publisher<Msg>::SharedPtr publisher(const std::string & topic, rclcpp::QoS qos)
+  {
+    return rclcpp::create_publisher<Msg>(
+      node_parameters_interface_, node_topics_interface_, "~/" + topicPrefix_ + topic, qos);
+  }
   rclcpp::Logger get_logger() { return (rclcpp::get_logger(logName_)); }
 
   template <class T>
@@ -177,7 +204,20 @@ private:
   image_transport::ImageTransport * imageTransport_{nullptr};
   camera_info_manager::CameraInfoManager * infoManager_{nullptr};
   image_transport::CameraPublisher pub_;
+  image_transport::CameraPublisher unmatchedPub_;
+  bool archiveFrames_{false};
+  int archiveQuality_{80};
+  std::chrono::steady_clock::time_point nextArchiveSample_{};
+  std::chrono::steady_clock::time_point nextPreview_{};
+  rclcpp::Publisher<flir_camera_msgs::msg::ArchiveFrame>::SharedPtr archivePub_;
+  rclcpp::Publisher<flir_camera_msgs::msg::ArchiveDrop>::SharedPtr dropPub_;
+  rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr samplePub_;
+  rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr infoPub_;
+  rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr jpegPub_, unmatchedJpegPub_, previewPub_;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr rawPub_, unmatchedRawPub_;
   rclcpp::Publisher<flir_camera_msgs::msg::ImageMetaData>::SharedPtr metaPub_;
+  rclcpp::Publisher<flir_camera_msgs::msg::ImageMetaData>::SharedPtr
+    unmatchedMetaPub_;
   std::string serial_;
   std::string logName_;
   std::string name_;
@@ -216,10 +256,18 @@ private:
   bool cameraStreaming_{false};
   std::mutex mutex_;
   std::condition_variable cv_;
-  std::deque<ImageConstPtr> bufferQueue_;
+  struct PendingFrame
+  {
+    ImageConstPtr image;
+    std::future<EncodedArchiveFrame> encoded;
+  };
+  std::deque<PendingFrame> bufferQueue_;
+  std::shared_ptr<ArchiveWorkerPool> archiveWorkerPool_;
+  bool archiveReuse_{false};
   size_t maxBufferQueueSize_{4};
+  PipelineCounters pipelineCounters_;  // protected by mutex_
   std::shared_ptr<std::thread> thread_;
-  bool keepRunning_{true};
+  std::atomic<bool> keepRunning_{true};
   std::map<std::string, NodeInfo> parameterMap_;
   std::vector<std::string> parameterList_;  // remember original ordering
   rclcpp::Subscription<flir_camera_msgs::msg::CameraControl>::SharedPtr controlSub_;
@@ -227,10 +275,12 @@ private:
   std::atomic<uint32_t> droppedCount_{0};
   std::atomic<uint32_t> queuedCount_{0};
   rclcpp::Time lastStatusTime_;
+  int metaQosDepth_{32};
   int qosDepth_{4};
   std::shared_ptr<Synchronizer> synchronizer_;
   std::shared_ptr<ExposureController> exposureController_;
   bool firstSynchronizedFrame_{true};
+  uint64_t unmatchedTimestampCount_{0};
   bool runStatusTimer_{false};
   // --------- related to diagnostics
   std::shared_ptr<diagnostic_updater::Updater> updater_;
